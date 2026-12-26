@@ -444,6 +444,7 @@ private fun BackendSession(state: BackendUiState, model: BackendViewModel, modif
                 session.myStartedAt,
                 markers,
                 myLocation?.let { RunnerMarker(it, ownLabel, stale = false, self = true) },
+                activeTracking?.distanceMeters ?: 0.0,
             ),
             enabled = !state.busy,
         )

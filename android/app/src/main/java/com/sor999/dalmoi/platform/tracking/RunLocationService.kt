@@ -1,5 +1,6 @@
 package com.sor999.dalmoi.platform.tracking
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -8,6 +9,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.Location
 import android.location.LocationListener
@@ -22,10 +24,10 @@ import com.sor999.dalmoi.R
 import com.sor999.dalmoi.app.DalmoiApplication
 import com.sor999.dalmoi.app.MainActivity
 import com.sor999.dalmoi.domain.model.ApiFailure
-import com.sor999.dalmoi.domain.model.ApiFailureKind
 import com.sor999.dalmoi.domain.model.GeoPoint
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -45,15 +47,17 @@ internal data class RunTrackingState(
     val positions: List<RunnerPosition> = emptyList(),
     val sharing: Boolean = false,
     val myLocation: GeoPoint? = null,
+    val distanceMeters: Double = 0.0,
 )
 
 class RunLocationService :
     Service(),
     LocationListener {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val fixes = Channel<Location>(Channel.CONFLATED)
     private val manager by lazy { getSystemService(LocationManager::class.java) }
     private val api by lazy { (application as DalmoiApplication).container.runLocationApi }
+    private val progressStore by lazy { RunProgressStore(this) }
+    private var uploads: GpsUploadQueue? = null
     private var activeId: Long? = null
     private var lastLocalFixNanos = 0L
 
@@ -62,23 +66,21 @@ class RunLocationService :
     @SuppressLint("MissingPermission")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val id = intent?.getLongExtra(EXTRA_SESSION, 0L) ?: 0L
-        if (id <= 0 || !api.signedIn.value) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        if (activeId != null) return START_NOT_STICKY
         val locationManager = manager
-        if (locationManager == null || !locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
         try {
+            // Every start must enter the foreground first; repeating it from a visible screen also restores
+            // location access that a system-initiated restart may lack.
             ServiceCompat.startForeground(
                 this,
                 NOTIFICATION_ID,
                 notification(),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION,
             )
+            if (activeId != null) return START_REDELIVER_INTENT
+            if (id <= 0 || !api.signedIn.value || locationManager == null) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
             locationManager.requestLocationUpdates(
                 LocationManager.GPS_PROVIDER,
                 GPS_INTERVAL,
@@ -92,9 +94,16 @@ class RunLocationService :
         } catch (_: IllegalArgumentException) {
             stopSelf()
             return START_NOT_STICKY
+        } catch (_: IllegalStateException) {
+            // The system may refuse a background restart; tracking resumes when the run screen opens.
+            stopSelf()
+            return START_NOT_STICKY
         }
         activeId = id
-        mutableTracking.value = RunTrackingState(sessionId = id)
+        val progress = progressStore.load(id)
+        val queue = GpsUploadQueue(SystemClock::elapsedRealtime) { api.submit(id, it) }
+        uploads = queue
+        mutableTracking.value = RunTrackingState(sessionId = id, distanceMeters = progress.distanceMeters)
         runCatching { locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull()
             ?.takeIf { SystemClock.elapsedRealtimeNanos() - it.elapsedRealtimeNanos in 0..RECENT_FIX_NANOS }
             ?.let(::showLocalFix)
@@ -102,15 +111,23 @@ class RunLocationService :
             api.signedIn.first { !it }
             stopSelf()
         }
-        scope.launch { uploadFixes(id) }
+        scope.launch { uploadFixes(queue, progress) }
         watchLocations(id)
-        return START_NOT_STICKY
+        return START_REDELIVER_INTENT
     }
 
     override fun onLocationChanged(location: Location) {
         if (activeId == null || !location.hasAccuracy() || !location.accuracy.isFinite()) return
         showLocalFix(location)
-        fixes.trySend(location)
+        val sample = GpsSample(
+            UUID.randomUUID().toString(),
+            location.time,
+            location.latitude,
+            location.longitude,
+            location.accuracy.toDouble(),
+            Instant.ofEpochMilli(location.time).toString(),
+        )
+        uploads?.offer(sample, TimeUnit.NANOSECONDS.toMillis(location.elapsedRealtimeNanos))
     }
 
     private fun showLocalFix(location: Location) {
@@ -133,32 +150,21 @@ class RunLocationService :
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
 
-    private suspend fun uploadFixes(id: Long) {
-        var lastSequence = -1L
-        for (fix in fixes) {
-            val timestamp = fix.time
-            if (timestamp <= lastSequence) continue
-            lastSequence = timestamp
-            val sample = GpsSample(
-                UUID.randomUUID().toString(),
-                timestamp,
-                fix.latitude,
-                fix.longitude,
-                fix.accuracy.toDouble(),
-                Instant.ofEpochMilli(timestamp).toString(),
+    private suspend fun uploadFixes(queue: GpsUploadQueue, initial: RunProgress) {
+        var progress = initial
+        try {
+            queue.drain(
+                onResult = { sample, valid ->
+                    if (valid) {
+                        progress = progress.advancedTo(GeoPoint(sample.latitude, sample.longitude))
+                        progressStore.save(progress)
+                    }
+                    mutableTracking.update { it.copy(sharing = valid, distanceMeters = progress.distanceMeters) }
+                },
+                onFailure = { mutableTracking.update { it.copy(sharing = false) } },
             )
-            try {
-                val valid = api.submit(id, sample)
-                mutableTracking.update { it.copy(sharing = valid) }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                mutableTracking.update { it.copy(sharing = false) }
-                if (failure.endsTracking()) {
-                    stopSelf()
-                    return
-                }
-            }
+        } catch (_: ApiFailure) {
+            stopSelf()
         }
     }
 
@@ -207,8 +213,11 @@ class RunLocationService :
 
     override fun onDestroy() {
         scope.cancel()
-        fixes.close()
-        if (activeId != null) manager?.removeUpdates(this)
+        // A refused restart never becomes active and must keep the distance for the next start.
+        if (activeId != null) {
+            manager?.removeUpdates(this)
+            progressStore.clear()
+        }
         mutableTracking.value = RunTrackingState()
         super.onDestroy()
     }
@@ -236,14 +245,6 @@ class RunLocationService :
             .build()
     }
 
-    private fun Exception.endsTracking(): Boolean {
-        if (this !is ApiFailure) return false
-        return when (kind) {
-            ApiFailureKind.Unauthorized, ApiFailureKind.Forbidden, ApiFailureKind.NotFound -> true
-            else -> code == "PARTICIPANT_NOT_RUNNING" || code == "SESSION_NOT_RUNNING"
-        }
-    }
-
     companion object {
         private const val EXTRA_SESSION = "sessionId"
         private const val GPS_INTERVAL = 5_000L
@@ -255,7 +256,8 @@ class RunLocationService :
         internal val tracking = mutableTracking.asStateFlow()
 
         internal fun start(context: Context, sessionId: Long) {
-            if (tracking.value.sessionId != null) return
+            val permission = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION)
+            if (permission != PackageManager.PERMISSION_GRANTED) return
             try {
                 val intent = Intent(context, RunLocationService::class.java).putExtra(EXTRA_SESSION, sessionId)
                 ContextCompat.startForegroundService(context, intent)

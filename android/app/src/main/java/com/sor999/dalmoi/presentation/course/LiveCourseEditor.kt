@@ -55,6 +55,7 @@ import androidx.core.location.LocationManagerCompat
 import com.sor999.dalmoi.BuildConfig
 import com.sor999.dalmoi.R
 import com.sor999.dalmoi.domain.model.GeoPoint
+import com.sor999.dalmoi.domain.model.distanceMetersTo
 import com.sor999.dalmoi.presentation.common.component.ActionButton
 import com.sor999.dalmoi.presentation.common.component.Body
 import com.sor999.dalmoi.presentation.common.component.LabeledInput
@@ -68,10 +69,6 @@ import com.sor999.dalmoi.presentation.common.theme.Spacing
 import com.sor999.dalmoi.presentation.common.theme.TextSizes
 import java.util.Locale
 import kotlin.coroutines.resume
-import kotlin.math.asin
-import kotlin.math.cos
-import kotlin.math.sin
-import kotlin.math.sqrt
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -388,12 +385,5 @@ private fun CourseNameDialog(
     }
 }
 
-private fun routeLengthKm(points: List<GeoPoint>): Double = points.zipWithNext().sumOf { (start, end) ->
-    val lat = Math.toRadians(end.latitude - start.latitude)
-    val lon = Math.toRadians(end.longitude - start.longitude)
-    val halfLat = sin(lat / 2)
-    val halfLon = sin(lon / 2)
-    val h = halfLat * halfLat + cos(Math.toRadians(start.latitude)) *
-        cos(Math.toRadians(end.latitude)) * halfLon * halfLon
-    6371.0088 * 2 * asin(sqrt(h.coerceIn(0.0, 1.0)))
-}
+private fun routeLengthKm(points: List<GeoPoint>): Double =
+    points.zipWithNext().sumOf { (start, end) -> start.distanceMetersTo(end) } / 1_000

@@ -75,6 +75,7 @@ import com.sor999.dalmoi.presentation.course.RunnerMarker
 import java.time.Duration
 import java.time.Instant
 import java.util.Locale
+import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
 @Composable
@@ -304,6 +305,7 @@ internal data class LiveRunningContent(
     val startedAt: Instant?,
     val runners: List<RunnerMarker>,
     val ownMarker: RunnerMarker?,
+    val distanceMeters: Double,
 )
 
 @Composable
@@ -505,7 +507,7 @@ internal fun RunningLayout(
                         ) {
                             RunningMetric(
                                 label(R.string.run_distance),
-                                if (live == null) "2.31" else "0.00",
+                                if (live == null) "2.31" else kilometers(live.distanceMeters.roundToInt()),
                                 Palette.White,
                                 Modifier.weight(1f),
                             )
