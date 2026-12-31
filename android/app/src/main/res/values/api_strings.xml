@@ -31,7 +31,6 @@
   <string name="api_my_status">내 참가 상태: %1$s</string>
   <string name="api_record_status">기록 정산: %1$s</string>
   <string name="api_record_refresh">정산 중입니다. 새로고침으로 결과를 확인하세요.</string>
-  <string name="api_gps_pending">현재 GPS 자동 수집은 연결되지 않았습니다. 위치를 업로드하지 않으면 기록 거리는 0으로 정산됩니다.</string>
   <string name="api_status_waiting">대기 중</string>
   <string name="api_status_running">진행 중</string>
   <string name="api_status_completed">완료</string>
